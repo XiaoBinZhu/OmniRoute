@@ -31,6 +31,22 @@ import { getUserDatabaseSettings } from "@/lib/db/databaseSettings";
 import { handleComboChat } from "@omniroute/open-sse/services/combo.ts";
 import { log } from "@omniroute/open-sse/utils/logger.ts";
 import { saveCallLog } from "@/lib/usageDb";
+import { recordSpecialtyRequestUsage } from "@/lib/usage/specialtyRequestAccounting";
+
+async function accountSuccessfulTranslation(
+  response: Response,
+  input: Parameters<typeof recordSpecialtyRequestUsage>[0]
+): Promise<Response> {
+  await recordSpecialtyRequestUsage(input);
+  // The multipart upload supplies no playback duration for per-second pricing.
+  return attachOmniRouteMetaToResponse(response, {
+    provider: input.provider,
+    model: input.model,
+    costUsd: 0,
+    latencyMs: Date.now() - input.startTime,
+    requestId: generateRequestId(),
+  });
+}
 
 /**
  * Copy a multipart body, swapping only the `model` field. Combo fan-out needs one
@@ -80,7 +96,9 @@ async function resolveTranslationCredentials(
     // connection-scoped key only when its allowlist admits keyless providers or
     // an in-scope connection serves it (chat's #9057).
     const keylessRejection = await keylessProviderRejection(provider, allowedConnections, () =>
-      getProviderCredentialsWithQuotaPreflight(credentialKey, null, allowedConnections)
+      getProviderCredentialsWithQuotaPreflight(credentialKey, null, allowedConnections, null, {
+        serviceKind: "stt",
+      })
     );
     return keylessRejection ? { response: keylessRejection } : { credentials: null };
   }
@@ -89,7 +107,9 @@ async function resolveTranslationCredentials(
   const credentials = await getProviderCredentialsWithQuotaPreflight(
     credentialKey,
     null,
-    allowedConnections
+    allowedConnections,
+    null,
+    { serviceKind: "stt" }
   );
   if (!credentials) {
     return {
@@ -156,14 +176,14 @@ async function translateWithModel(
 
   if (response?.ok) {
     await clearRecoveredProviderState(credentials);
-    // No text body / playback duration available from the multipart upload, so
-    // per-second pricing cannot be applied → cost 0 (ADD-only headers, body intact).
-    response = attachOmniRouteMetaToResponse(response, {
+    response = await accountSuccessfulTranslation(response, {
+      endpoint: "/v1/audio/translations",
       provider,
       model: resolvedModel,
-      costUsd: 0,
-      latencyMs: Date.now() - startTime,
-      requestId: generateRequestId(),
+      apiKeyId,
+      apiKeyName,
+      connectionId,
+      startTime,
     });
     saveCallLog({
       method: "POST",
@@ -251,9 +271,10 @@ async function postHandler(request) {
   }
 
   // Enforce API key policies (model restrictions + budget limits); nest 路径由 nest 自身限额
+  // Upstream: exact-bare keeps combo names on the combo path.
   const policy = nestCtx
     ? { rejection: null, apiKeyInfo: null }
-    : await enforceApiKeyPolicy(request, modelStr);
+    : await enforceApiKeyPolicy(request, modelStr, { comboRouting: "exact-bare" });
   if (policy.rejection) return policy.rejection;
 
   // Forwarded into translateWithModel() (and combo fan-out below) so the

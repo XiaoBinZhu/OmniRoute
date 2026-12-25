@@ -33,6 +33,16 @@ import {
   rateLimitedProviderResponse,
 } from "@/app/api/v1/_shared/rateLimit";
 import { saveCallLog } from "@/lib/usageDb";
+import {
+  recordCortecsRerankUsd,
+  recordSpecialtyRequestUsage,
+} from "@/lib/usage/specialtyRequestAccounting";
+import {
+  CORTECS_RERANK_USD_HEADERS,
+  isCortecsRerankUrl,
+  markUnknownCortecsCost,
+  readCortecsRerankUsd,
+} from "@omniroute/open-sse/utils/cortecsRerankUsd.ts";
 import { attachOmniRouteMetaHeaders } from "@/domain/omnirouteResponseMeta";
 import { generateRequestId } from "@/shared/utils/requestId";
 import { CORS_HEADERS } from "@omniroute/open-sse/utils/cors.ts";
@@ -99,9 +109,10 @@ async function postHandler(request, _context) {
 
   try {
     // Enforce API key policies (model restrictions + budget limits); nest 路径由 nest 自身限额
+    // Upstream: exact-bare keeps combo names on the combo path (no silent bare-model routing).
     const policy = nestCtx
       ? { rejection: null, apiKeyInfo: null }
-      : await enforceApiKeyPolicy(request, body.model);
+      : await enforceApiKeyPolicy(request, body.model, { comboRouting: "exact-bare" });
     if (policy.rejection) return policy.rejection;
     // GHSA-3w2r: credential selection (direct and per combo target) stays inside
     // the key's connection scope, the same scope chat applies.
@@ -294,6 +305,8 @@ export async function handleValidatedRerankRequestBody(
       };
     }
 
+    const startTime = Date.now();
+    const connectionId = (credentials as { connectionId?: string } | null)?.connectionId;
     const response = await handleRerank({
       model: body.model,
       query: body.query,
@@ -303,11 +316,43 @@ export async function handleValidatedRerankRequestBody(
       credentials,
       resolvedProvider: runtimeProvider,
       resolvedModel: resolvedModelId,
-      connectionId: (credentials as { connectionId?: string } | null)?.connectionId || null,
+      connectionId: connectionId ?? null,
       apiKeyId: meta.apiKeyId || null,
       apiKeyName: meta.apiKeyName || null,
-      onPricedCall: (call) =>
-        recordModalCallCost(meta.apiKeyId, { ...call, serviceTier: MODAL_LEDGER_SERVICE_TIER }),
+      onPricedCall: async ({ provider, model, costUsd, searchUnits, reported, requestId }) => {
+        if (reported) {
+          await recordCortecsRerankUsd(
+            {
+              model,
+              connectionId,
+              apiKeyId: meta.apiKeyId,
+              apiKeyName: meta.apiKeyName,
+              startTime,
+              requestId,
+            },
+            reported
+          );
+          return;
+        }
+        recordModalCallCost(meta.apiKeyId, {
+          provider,
+          model,
+          costUsd,
+          serviceTier: MODAL_LEDGER_SERVICE_TIER,
+        });
+        await recordSpecialtyRequestUsage({
+          endpoint: "/v1/rerank",
+          apiKeyId: meta.apiKeyId,
+          apiKeyName: meta.apiKeyName,
+          connectionId,
+          provider,
+          model,
+          startTime,
+          calculatedCostUsd: costUsd > 0 ? costUsd : null,
+          billingUnit: "search_unit",
+          billingQuantity: searchUnits > 0 ? searchUnits : null,
+        });
+      },
       requestedModel,
       comboName: meta.comboName || null,
     });
@@ -345,6 +390,7 @@ export async function handleValidatedRerankRequestBody(
 
       const token = credentials?.apiKey || credentials?.accessToken;
       const startTime = Date.now();
+      const cortecsUsd = isCortecsRerankUrl(localProvider.baseUrl);
       // One body serves every known local server: Cohere/OpenAI spelling (`documents`,
       // `return_documents`) plus the TEI spelling (`texts`, `return_text`). See
       // `_shared/rerankLocalNodeShapes.ts`.
@@ -362,7 +408,9 @@ export async function handleValidatedRerankRequestBody(
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
+          ...(cortecsUsd ? CORTECS_RERANK_USD_HEADERS : {}),
         },
+        ...(cortecsUsd ? { redirect: "error" } : {}),
         body: upstreamBody,
       };
       try {
@@ -415,11 +463,29 @@ export async function handleValidatedRerankRequestBody(
         // Fold TEI's bare `[{index, score, text}]`, `score`-only gateways, and
         // Voyage-style `{data: [...]}` into the Cohere envelope clients (and the
         // memory engine, which reads `relevance_score`) expect.
-        const data = normalizeLocalRerankResponse(await res.json(), body.documents, {
+        const upstreamData = await res.json();
+        const data = normalizeLocalRerankResponse(upstreamData, body.documents, {
           top_n: body.top_n as number | undefined,
           return_documents: body.return_documents as boolean | undefined,
         });
         const latencyMs = Date.now() - startTime;
+        const requestId = generateRequestId();
+        const accounting = {
+          model: localModel,
+          apiKeyId: meta.apiKeyId,
+          apiKeyName: meta.apiKeyName,
+          connectionId: (credentials as { connectionId?: string } | null)?.connectionId,
+          startTime,
+          requestId,
+        };
+        const reported = cortecsUsd ? readCortecsRerankUsd(upstreamData) : null;
+        if (reported) await recordCortecsRerankUsd(accounting, reported);
+        else
+          await recordSpecialtyRequestUsage({
+            ...accounting,
+            endpoint: "/v1/rerank",
+            provider: prefix,
+          });
         saveCallLog({
           method: "POST",
           path: "/v1/rerank",
@@ -429,7 +495,7 @@ export async function handleValidatedRerankRequestBody(
           connectionId:
             (credentials as { connectionId?: string } | null)?.connectionId || undefined,
           duration: latencyMs,
-          tokens: { prompt_tokens: 0, completion_tokens: 0 },
+          tokens: { prompt_tokens: 0, completion_tokens: 0, ...reported?.tokens },
           requestBody: {
             model: body.model,
             query: body.query,
@@ -449,10 +515,12 @@ export async function handleValidatedRerankRequestBody(
         attachOmniRouteMetaHeaders(headers, {
           provider: prefix,
           model: localModel,
-          costUsd: 0,
+          costUsd: reported?.costUsd ?? 0,
           latencyMs,
-          requestId: generateRequestId(),
+          usage: reported?.tokens,
+          requestId,
         });
+        if (reported?.costUsd === null) markUnknownCortecsCost(headers);
         return new Response(JSON.stringify(data), {
           status: 200,
           headers,
