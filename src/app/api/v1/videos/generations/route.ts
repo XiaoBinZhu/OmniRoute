@@ -1,5 +1,5 @@
 import { getFalCompatibilityPreparer } from "@/lib/fal/compatibility";
-import { handleVideoGeneration } from "@omniroute/open-sse/handlers/videoGeneration.ts";
+import { runVideoRequestWithAccounting } from "@/lib/usage/videoRequestAccounting";
 import { getRequestedModelEndpointMismatch } from "@/lib/providerModels/modelEndpointGuard";
 import { runWithCallLogApiKeyContext } from "@/lib/usage/callLogApiKeyContext";
 import { createRequestMediaSink } from "@/app/api/v1/_helpers/mediaSink";
@@ -100,9 +100,10 @@ async function postHandler(request, context) {
   }
 
   // Enforce API key policies (model restrictions + budget limits); nest 路径由 nest 自身限额
+  // Upstream: exact-bare keeps combo names on the combo path.
   const policy = nestCtx
     ? { rejection: null, apiKeyInfo: null }
-    : await enforceApiKeyPolicy(request, body.model);
+    : await enforceApiKeyPolicy(request, body.model, { comboRouting: "exact-bare" });
   if (policy.rejection) return policy.rejection;
   // GHSA-3w2r: credential selection (direct and per combo target) stays inside
   // the key's connection scope, the same scope chat applies.
@@ -152,6 +153,7 @@ async function postHandler(request, context) {
           body,
           {
             prepareFalInput: getFalCompatibilityPreparer(),
+            generateVideo: runVideoRequestWithAccounting,
             request,
             policy,
             mediaSink,
@@ -195,7 +197,9 @@ async function postHandler(request, context) {
     credentials = await getProviderCredentialsWithQuotaPreflight(
       resolveVideoCredentialProvider(provider),
       null,
-      allowedConnections
+      allowedConnections,
+      null,
+      { serviceKind: "video" }
     );
     if (!credentials) {
       return errorResponse(
@@ -214,7 +218,8 @@ async function postHandler(request, context) {
       provider,
       null,
       allowedConnections,
-      requestedModel
+      requestedModel,
+      { serviceKind: "video" }
     );
     if (!credentials) {
       return errorResponse(
@@ -229,13 +234,13 @@ async function postHandler(request, context) {
       return rateLimitedProviderResponse(provider, credentials);
     }
   } else if (providerConfig?.authType === "none") {
-    const local = await resolveLocalOverrideCredentials(provider, allowedConnections);
+    const local = await resolveLocalOverrideCredentials(provider, allowedConnections, "video");
     if (local.rejection) return local.rejection;
     credentials = local.credentials;
   }
 
   const result: MediaGenerationResultLike = await withApiKeyContext(() =>
-    handleVideoGeneration({
+    runVideoRequestWithAccounting({
       prepareFalInput: getFalCompatibilityPreparer(),
       body,
       credentials,

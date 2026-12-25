@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { handleChat } from "@/sse/handlers/chat";
+import { dispatchWithPersistentLifecycle } from "@/lib/responses/persistentLifecycle";
 import { maybeQueueQuotaSessionRecovery } from "@/lib/quota/quotaSessionRecovery";
 import { logAdmissionRejection } from "@/sse/handlers/admissionRejectionLog";
 import { CORS_HEADERS } from "@/shared/utils/cors";
@@ -21,12 +22,15 @@ import {
   resolveSessionId,
 } from "@/shared/middleware/chatBodyAdmission";
 import { SSE_HEARTBEAT_INTERVAL_MS } from "@omniroute/open-sse/config/constants";
-import { resolveStreamFlag } from "@omniroute/open-sse/utils/aiSdkCompat";
+import { resolveClientStreamFlag, resolveStreamFlag } from "@omniroute/open-sse/utils/aiSdkCompat";
 import { errorResponse } from "@omniroute/open-sse/utils/error";
+import { formatResponsesContextOverflow } from "@omniroute/open-sse/utils/streamErrorFormat";
+import { OPENAI_RESPONSES_ERROR_FRAME } from "@omniroute/open-sse/utils/earlyStreamKeepalive";
+import { withRequiredApiKeyKeepalive } from "@/shared/utils/requiredApiKeyTransport";
 import {
-  withEarlyStreamKeepalive,
-  OPENAI_RESPONSES_ERROR_FRAME,
-} from "@omniroute/open-sse/utils/earlyStreamKeepalive";
+  resolveJsonKeepaliveThresholdMs,
+  withEarlyJsonKeepalive,
+} from "@omniroute/open-sse/utils/earlyJsonKeepalive";
 import { createStreamDeadlineSignal } from "@omniroute/open-sse/utils/streamDeadlineSignal";
 import { resolveKeepaliveThreshold } from "@omniroute/open-sse/utils/keepaliveThreshold";
 import {
@@ -122,6 +126,51 @@ export function buildRequestKeepaliveFrame(body: { model?: unknown } | null | un
   });
 }
 
+type ChatAdmissionLease = Parameters<typeof releaseChatAdmissionAfterHandler>[1];
+
+/**
+ * The request did not ask for the route's own SSE transport. When the handler will answer
+ * with JSON, no byte reaches the client until the answer is complete, so a proxy with an
+ * idle-read timeout (Cloudflare 524 at ~120 s) cuts slow reasoning answers. Keep that
+ * connection open with leading whitespace; the admission lease is held until the handler
+ * settles, not just until the keepalive response opens.
+ */
+async function respondWithoutTransportStream(ctx: {
+  request: any;
+  resolved: Parameters<typeof handleChat>[0];
+  body: Parameters<typeof handleChat>[2];
+  correlationId: string;
+  accept: string;
+  lease: ChatAdmissionLease;
+  finishAdmission: (response: Response) => Response | Promise<Response>;
+  nestCtx?: NestBillingContext | null;
+}): Promise<Response> {
+  const { request, resolved, body, correlationId, accept } = ctx;
+  const answer = dispatchWithPersistentLifecycle(resolved, body, () =>
+    handleChat(resolved, null, body, correlationId)
+  ).then(async (handlerResponse) => {
+    const recoveryResponse = await maybeQueueQuotaSessionRecovery({
+      request: resolved,
+      body,
+      response: handlerResponse,
+      endpoint: "responses",
+    });
+    // Fork: settle Nest billing on the final response (also inside the JSON keepalive wrapper).
+    return withNestBilling(recoveryResponse, ctx.nestCtx ?? null);
+  });
+  const userAgent = request.headers.get("user-agent");
+  if (resolveClientStreamFlag(body, accept, "openai-responses", userAgent)) {
+    return ctx.finishAdmission(await answer);
+  }
+  return withEarlyJsonKeepalive(
+    releaseChatAdmissionAfterHandler(answer, ctx.lease, { signal: request.signal }),
+    {
+      thresholdMs: resolveJsonKeepaliveThresholdMs(),
+      extraHeaders: { "X-Correlation-Id": correlationId },
+    }
+  );
+}
+
 async function postHandler(request: any) {
   // Defense-in-depth: the authz proxy (src/proxy.ts) is the primary gate, but
   // its matcher can miss path variants (e.g. uppercase /V1/ aliases), so the
@@ -156,6 +205,12 @@ async function postHandler(request: any) {
     releaseChatAdmissionWhenDone(response, admission.lease, { signal: request.signal });
 
   try {
+    // One id for nest preflight and the handler below: prefer the caller's
+    // X-Correlation-Id, then X-Request-Id, and only generate one if both are absent.
+    const callerCorrelationId =
+      resolveIncomingCorrelationId(request.headers.get("x-correlation-id")) ??
+      resolveIncomingCorrelationId(request.headers.get("x-request-id")) ??
+      generateRequestId();
     let parsedBody;
     try {
       parsedBody = await request.json();
@@ -239,9 +294,7 @@ async function postHandler(request: any) {
           edgeEstimateCompletionCap()
         ),
         stream,
-        requestId:
-          resolveIncomingCorrelationId(request.headers.get("x-correlation-id")) ??
-          generateRequestId(),
+        requestId: callerCorrelationId,
         idempotencyKey: request.headers.get("x-idempotency-key"),
         clientIp: request.headers.get("x-real-ip"),
         errorFormat: "openai",
@@ -259,48 +312,49 @@ async function postHandler(request: any) {
       parsedBody
     );
     const accept = String(request.headers?.get?.("accept") || "");
-    const correlationId =
-      resolveIncomingCorrelationId(request.headers.get("x-correlation-id")) ??
-      resolveIncomingCorrelationId(request.headers.get("x-request-id")) ??
-      generateRequestId();
+    const correlationId = nestCtx?.requestId ?? callerCorrelationId;
     const wantsStreaming = resolveStreamFlag(resolvedBody?.stream, accept, "openai-responses");
     if (wantsStreaming) {
       const thresholdMs = resolveKeepaliveThreshold(resolvedBody?.model);
       const { signal: streamSignal, deadlineController } = createStreamDeadlineSignal(
         request.signal
       );
-      const handlerResponse = releaseChatAdmissionAfterHandler(
-        handleChat(resolved, null, resolvedBody, correlationId, streamSignal),
-        admission.lease,
-        { signal: streamSignal }
-      );
       const keepaliveFrame = buildRequestKeepaliveFrame(resolvedBody);
-      return await withNestBilling(
-        await withEarlyStreamKeepalive(handlerResponse, {
-          signal: streamSignal,
-          thresholdMs,
-          startupFrame: keepaliveFrame,
-          applicationKeepalive: {
-            frame: keepaliveFrame,
-            intervalMs: SSE_HEARTBEAT_INTERVAL_MS,
-          },
-          errorFrame: OPENAI_RESPONSES_ERROR_FRAME,
-          extraHeaders: { "X-Correlation-Id": correlationId },
-          correlationId,
-          deadlineController,
-        }),
-        nestCtx
-      );
+      const dispatch = () =>
+        releaseChatAdmissionAfterHandler(
+          handleChat(resolved, null, resolvedBody, correlationId, streamSignal).then((response) =>
+            formatResponsesContextOverflow(response, keepaliveFrame)
+          ),
+          admission.lease,
+          { signal: streamSignal }
+        );
+      const streamedResponse = await withRequiredApiKeyKeepalive(dispatch, {
+        signal: streamSignal,
+        thresholdMs,
+        startupFrame: keepaliveFrame,
+        applicationKeepalive: {
+          frame: keepaliveFrame,
+          intervalMs: SSE_HEARTBEAT_INTERVAL_MS,
+        },
+        errorFrame: OPENAI_RESPONSES_ERROR_FRAME,
+        extraHeaders: { "X-Correlation-Id": correlationId },
+        correlationId,
+        deadlineController,
+      });
+      // Fork: Nest billing is settled after the keepalive wrapper returns the real response.
+      return withNestBilling(streamedResponse, nestCtx);
     }
 
-    const handlerResponse = await handleChat(resolved, null, resolvedBody, correlationId);
-    const recoveryResponse = await maybeQueueQuotaSessionRecovery({
-      request: resolved,
+    return await respondWithoutTransportStream({
+      request,
+      resolved,
       body: resolvedBody,
-      response: handlerResponse,
-      endpoint: "responses",
+      correlationId,
+      accept,
+      lease: admission.lease,
+      finishAdmission,
+      nestCtx,
     });
-    return finishAdmission(withNestBilling(recoveryResponse, nestCtx));
   } catch (error) {
     if (nestCtx) {
       void nestSettle(nestAbortSettleInput(nestCtx, error));
