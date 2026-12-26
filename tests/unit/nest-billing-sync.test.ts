@@ -14,7 +14,7 @@ const REQ_ID = "req-fixed-sync-1";
 
 function ctx(overrides: Partial<NestBillingContext> = {}): NestBillingContext {
   return {
-    ticket: "ticket-sync-1",
+    ticket: crypto.randomUUID(),
     startedAt: Date.now(),
     model: "agnes-3.0-flash",
     promptTokensEstimate: 10,
