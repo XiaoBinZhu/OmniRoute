@@ -1,7 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import { getDbInstance } from "../db/core";
-import { nestBillingConfig, isNestBillingEnabled } from "./config";
+import {
+  saveNestBillingEvent,
+  stageNestBillingSettlement,
+  updateNestBillingDelivery,
+} from "../db/nestBillingEvents";
+import { nestBillingConfig, nestBillingDelivery, isNestBillingEnabled } from "./config";
 
 export interface NestPreflightInput {
   key: string;
@@ -100,6 +105,7 @@ export async function nestPreflight(input: NestPreflightInput): Promise<NestPref
     };
   }
   const { baseUrl, timeoutMs } = nestBillingConfig();
+  const delivery = nestBillingDelivery();
   // T2.1/N8：幂等键必须能回传——客户端没带时用本地生成的 UUID，
   // 并随 settle 的 billingRequestId 传回，否则 ticket 过期后无法定位预扣会话。
   const sentIdempotencyKey = input.idempotencyKey?.trim() || randomUUID();
@@ -121,6 +127,7 @@ export async function nestPreflight(input: NestPreflightInput): Promise<NestPref
         "Content-Type": "application/json",
         Authorization: `Bearer ${input.key}`,
         "x-idempotency-key": sentIdempotencyKey,
+        ...(delivery === "pull" ? { "x-nest-settlement-mode": "pull" } : {}),
         // T2.2：透传客户端 IP（不传时 nest 用 socket 对端，白名单令牌会被误判）
         ...(input.clientIp ? { "x-real-ip": input.clientIp } : {}),
       },
@@ -163,6 +170,14 @@ export async function nestPreflight(input: NestPreflightInput): Promise<NestPref
       };
     }
     const payload = envelope?.data ?? envelope;
+    if (delivery === "pull" && payload?.settlementMode !== "pull") {
+      return {
+        ok: false,
+        status: 503,
+        message: "Nest pull settlement is not ready",
+        reason: "billing_unavailable",
+      };
+    }
     const ticket = payload?.ticket;
     if (typeof ticket !== "string" || !ticket) {
       return {
@@ -173,17 +188,37 @@ export async function nestPreflight(input: NestPreflightInput): Promise<NestPref
         reason: "billing_unavailable",
       };
     }
+    const billingRequestId =
+      typeof payload?.billingRequestId === "string" && payload.billingRequestId
+        ? payload.billingRequestId
+        : sentIdempotencyKey;
+    try {
+      saveNestBillingEvent(
+        ticket,
+        "admitted",
+        delivery,
+        JSON.stringify({
+          billingRequestId,
+          model: input.model,
+          endpoint: input.endpoint,
+          units: input.units,
+        })
+      );
+    } catch (error) {
+      console.error("[nestBilling] could not record admission:", (error as Error).message);
+      return {
+        ok: false,
+        status: 503,
+        message: "Billing journal unavailable",
+        reason: "billing_unavailable",
+      };
+    }
     return {
       ok: true,
       ticket,
       userId: payload?.userId,
       tokenId: payload?.tokenId,
-      // T2.1/N8：nest 预检返回的幂等键（＝写入 billing_session 的 requestId）；
-      // 缺失时（旧版 nest）回退到本地发送的 x-idempotency-key。
-      billingRequestId:
-        typeof payload?.billingRequestId === "string" && payload.billingRequestId
-          ? payload.billingRequestId
-          : sentIdempotencyKey,
+      billingRequestId,
     };
   } catch (error) {
     // N15：nest 不可达/超时 → 503 billing_unavailable（客户端可重试），不是 502
@@ -266,18 +301,12 @@ export async function nestVerify(
 
 /** Postflight: POST /ai/edge/settle with bounded retries. */
 export async function nestSettle(input: NestSettleInput): Promise<{ ok: boolean; error?: string }> {
-  if (!isNestBillingEnabled()) return { ok: true };
-  const { baseUrl, edgeSecret, timeoutMs } = nestBillingConfig();
-  if (!edgeSecret) {
-    return { ok: false, error: "NEST_EDGE_SECRET is not configured" };
-  }
   const body = JSON.stringify({
     ticket: input.ticket,
     status: input.status,
     usage: input.usage,
     durationMs: Math.max(0, Math.floor(input.durationMs)),
     aborted: input.aborted === true,
-    error: input.error ?? undefined,
     upstreamProvider: input.upstreamProvider ?? undefined,
     upstreamModel: input.upstreamModel ?? undefined,
     upstreamCost: input.upstreamCost ?? undefined,
@@ -288,7 +317,27 @@ export async function nestSettle(input: NestSettleInput): Promise<{ ok: boolean;
     usageProvenance: input.usageProvenance ?? undefined,
     endpoint: input.endpoint ?? undefined,
     model: input.model ?? undefined,
+    units: input.units,
   });
+
+  const { baseUrl, edgeSecret, timeoutMs } = nestBillingConfig();
+  let eventId: string;
+  try {
+    const event = stageNestBillingSettlement(
+      input.ticket,
+      nestBillingDelivery(),
+      body,
+      Math.max(30_000, timeoutMs * 3 + 5_000)
+    );
+    if (event.delivery === "pull") return { ok: true };
+    eventId = event.id;
+  } catch (error) {
+    console.error("[nestBilling] could not record settlement:", (error as Error).message);
+    return { ok: false, error: "Billing journal unavailable" };
+  }
+  if (!isNestBillingEnabled() || !edgeSecret) {
+    return { ok: false, error: "Nest push delivery unavailable" };
+  }
 
   let lastError = "";
   let lastStatus: number | null = null;
@@ -303,7 +352,15 @@ export async function nestSettle(input: NestSettleInput): Promise<{ ok: boolean;
         body,
         signal: timeoutSignal(timeoutMs),
       });
-      if (response.ok) return { ok: true };
+      if (response.ok) {
+        const receipt = await readEnvelope(response);
+        if ((receipt?.data ?? receipt)?.outcome === "needs_review") {
+          updateNestBillingDelivery(eventId, "dead", 422, "Nest settlement needs review");
+          return { ok: false, error: "Nest settlement needs review" };
+        }
+        updateNestBillingDelivery(eventId, "sent", response.status);
+        return { ok: true };
+      }
       lastError = `settle HTTP ${response.status}`;
       lastStatus = response.status;
       if (response.status < 500) break;
@@ -314,7 +371,7 @@ export async function nestSettle(input: NestSettleInput): Promise<{ ok: boolean;
     await new Promise((resolve) => setTimeout(resolve, 250 * Math.pow(3, attempt)));
   }
 
-  enqueueOutbox(input.ticket, body, lastError, lastStatus);
+  updateNestBillingDelivery(eventId, "pending", lastStatus, lastError);
   return { ok: false, error: lastError };
 }
 
@@ -399,6 +456,10 @@ export async function replayNestBillingOutbox(limit = 20): Promise<OutboxReplayO
         signal: timeoutSignal(timeoutMs),
       });
       status = response.status;
+      if (response.ok) {
+        const receipt = await readEnvelope(response);
+        if ((receipt?.data ?? receipt)?.outcome === "needs_review") status = 422;
+      }
     } catch (error) {
       status = 0;
       errorText = String((error as Error)?.message ?? error);
@@ -424,7 +485,7 @@ export async function replayNestBillingOutbox(limit = 20): Promise<OutboxReplayO
       break;
     }
 
-    if (status === 400 || status === 402) {
+    if (status === 400 || status === 402 || status === 422) {
       db.prepare(
         `UPDATE nest_billing_outbox SET status = 'dead', attempts = ?, last_status = ?, last_error = ? WHERE id = ?`
       ).run(attempts, status, `HTTP ${status} (dead)`, row.id);

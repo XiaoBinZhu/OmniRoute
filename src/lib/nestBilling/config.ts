@@ -19,6 +19,10 @@ export function isNestBillingEnabled(env: EnvLike = process.env): boolean {
   return raw === "1" || raw === "true" || raw === "yes";
 }
 
+export function nestBillingDelivery(env: EnvLike = process.env): "push" | "pull" {
+  return env.NEST_BILLING_SETTLEMENT_MODE?.trim() === "pull" ? "pull" : "push";
+}
+
 export function nestBillingConfig(): {
   baseUrl: string;
   edgeSecret: string;

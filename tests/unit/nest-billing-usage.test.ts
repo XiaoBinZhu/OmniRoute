@@ -56,7 +56,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void
 
 function ctx(overrides: Partial<NestBillingContext> = {}): NestBillingContext {
   return {
-    ticket: "t2-3",
+    ticket: crypto.randomUUID(),
     startedAt: Date.now(),
     model: "claude-sonnet-4-5",
     promptTokensEstimate: 1200,
